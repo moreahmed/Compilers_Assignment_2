@@ -1,3 +1,4 @@
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -160,11 +161,12 @@ struct CompilerInfo
 enum TokenType{
                 IF, THEN, ELSE, END, REPEAT, UNTIL, READ, WRITE,
                 ASSIGN, EQUAL, LESS_THAN,
+                PLUS_PLUS, MINUS_MINUS,
                 PLUS, MINUS, TIMES, DIVIDE, POWER,
                 SEMI_COLON,
                 LEFT_PAREN, RIGHT_PAREN,
                 LEFT_BRACE, RIGHT_BRACE,
-                ID, NUM,
+                ID, NUM, REAL_NUM,
                 ENDFILE, ERROR
               };
 
@@ -173,11 +175,12 @@ const char* TokenTypeStr[]=
             {
                 "If", "Then", "Else", "End", "Repeat", "Until", "Read", "Write",
                 "Assign", "Equal", "LessThan",
+                "PlusPlus", "MinusMinus",
                 "Plus", "Minus", "Times", "Divide", "Power",
                 "SemiColon",
                 "LeftParen", "RightParen",
                 "LeftBrace", "RightBrace",
-                "ID", "Num",
+                "ID", "Num", "RealNum",
                 "EndFile", "Error"
             };
 
@@ -210,6 +213,9 @@ const Token symbolic_tokens[]=
     Token(ASSIGN, ":="),
     Token(EQUAL, "="),
     Token(LESS_THAN, "<"),
+    Token(PLUS_PLUS, "++"),
+    Token(MINUS_MINUS, "--"),
+    Token(PLUS_PLUS, "+-"),
     Token(PLUS, "+"),
     Token(MINUS, "-"),
     Token(TIMES, "*"),
@@ -260,10 +266,21 @@ void GetNextToken(CompilerInfo* pci, Token* ptoken)
     }
     else if(IsDigit(s[0]))
     {
-        int j=1;
+        int j=0;
+
         while(IsDigit(s[j])) j++;
 
-        ptoken->type=NUM;
+        if (s[j] == '.' && IsDigit(s[j+1]))
+        {
+            j++;
+            while (IsDigit(s[j])) j++;
+
+            ptoken->type = REAL_NUM;
+        }
+        else {
+            ptoken->type=NUM;
+        }
+
         Copy(ptoken->str, s, j);
     }
     else if(IsLetterOrUnderscore(s[0]))
@@ -299,11 +316,13 @@ void GetNextToken(CompilerInfo* pci, Token* ptoken)
 // assignstmt -> identifier := expr
 // readstmt -> read identifier
 // writestmt -> write expr
-// expr -> mathexpr [ (<|=) mathexpr ]
-// mathexpr -> term { (+|-) term }    left associative
-// term -> factor { (*|/) factor }    left associative
-// factor -> newexpr { ^ newexpr }    right associative
-// newexpr -> ( mathexpr ) | number | identifier
+// expr -> extended_math_expr [(<|=) extended_math_expr]
+
+// extended_math_expr -> math_expr { (++|--) math_expr }
+
+// math_expr -> term { (+|-) term }
+// term -> factor { (*|/) factor }
+// factor -> newexpr { ^ newexpr }
 
 enum NodeKind{
                 IF_NODE, REPEAT_NODE, ASSIGN_NODE, READ_NODE, WRITE_NODE,
@@ -317,12 +336,12 @@ const char* NodeKindStr[]=
                 "Oper", "Num", "ID"
             };
 
-enum ExprDataType {VOID, INTEGER, BOOLEAN};
+enum ExprDataType {VOID, INTEGER, REAL, BOOLEAN};
 
 // Used for debugging only /////////////////////////////////////////////////////////
 const char* ExprDataTypeStr[]=
             {
-                "Void", "Integer", "Boolean"
+                "Void", "Integer", "REAL", "Boolean"
             };
 
 #define MAX_CHILDREN 3
@@ -334,7 +353,7 @@ struct TreeNode
 
     NodeKind node_kind;
 
-    union{TokenType oper; int num; char* id;}; // defined for expression/int/identifier only
+    union{TokenType oper; int num; double real_num; char* id;}; // defined for expression/int/identifier only
     ExprDataType expr_data_type; // defined for expression/int/identifier only
 
     int line_num;
@@ -358,6 +377,7 @@ void Match(CompilerInfo* pci, ParseInfo* ppi, TokenType expected_token_type)
 }
 
 TreeNode* MathExpr(CompilerInfo*, ParseInfo*);
+TreeNode* ExtendedMathExpr(CompilerInfo*, ParseInfo*);
 
 // newexpr -> ( mathexpr ) | number | identifier
 TreeNode* NewExpr(CompilerInfo* pci, ParseInfo* ppi)
@@ -373,6 +393,23 @@ TreeNode* NewExpr(CompilerInfo* pci, ParseInfo* ppi)
         tree->num=0; while(*num_str) tree->num=tree->num*10+((*num_str++)-'0');
         tree->line_num=pci->in_file.cur_line_num;
         Match(pci, ppi, ppi->next_token.type);
+
+        tree->expr_data_type = INTEGER;
+
+        pci->debug_file.Out("End NewExpr");
+        return tree;
+    } 
+    else if (ppi->next_token.type == REAL_NUM)
+    {
+        TreeNode* tree=new TreeNode;
+        tree->node_kind=NUM_NODE;
+
+        tree->real_num = atof(ppi->next_token.str);
+        tree->line_num=pci->in_file.cur_line_num;
+
+        Match(pci, ppi, ppi->next_token.type);
+
+        tree->expr_data_type = REAL;
 
         pci->debug_file.Out("End NewExpr");
         return tree;
@@ -393,7 +430,7 @@ TreeNode* NewExpr(CompilerInfo* pci, ParseInfo* ppi)
     if(ppi->next_token.type==LEFT_PAREN)
     {
         Match(pci, ppi, LEFT_PAREN);
-        TreeNode* tree=MathExpr(pci, ppi);
+        TreeNode* tree=ExtendedMathExpr(pci, ppi);
         Match(pci, ppi, RIGHT_PAREN);
 
         pci->debug_file.Out("End NewExpr");
@@ -477,12 +514,37 @@ TreeNode* MathExpr(CompilerInfo* pci, ParseInfo* ppi)
     return tree;
 }
 
+TreeNode* ExtendedMathExpr(CompilerInfo* pci, ParseInfo* ppi)
+{
+    TreeNode* tree = MathExpr(pci, ppi);
+
+    while (
+        ppi->next_token.type == PLUS_PLUS ||
+        ppi->next_token.type == MINUS_MINUS
+    )
+    {
+        TreeNode* new_tree = new TreeNode;
+
+        new_tree->node_kind = OPER_NODE;
+        new_tree->oper = ppi->next_token.type;
+        new_tree->line_num = pci->in_file.cur_line_num;
+
+        new_tree->child[0] = tree;
+        Match(pci, ppi, ppi->next_token.type);
+        new_tree->child[1] = MathExpr(pci, ppi);
+
+        tree = new_tree;
+    }
+
+    return tree;
+}
+
 // expr -> mathexpr [ (<|=) mathexpr ]
 TreeNode* Expr(CompilerInfo* pci, ParseInfo* ppi)
 {
     pci->debug_file.Out("Start Expr");
 
-    TreeNode* tree=MathExpr(pci, ppi);
+    TreeNode* tree=ExtendedMathExpr(pci, ppi);
 
     if(ppi->next_token.type==EQUAL || ppi->next_token.type==LESS_THAN)
     {
@@ -493,7 +555,7 @@ TreeNode* Expr(CompilerInfo* pci, ParseInfo* ppi)
 
         new_tree->child[0]=tree;
         Match(pci, ppi, ppi->next_token.type);
-        new_tree->child[1]=MathExpr(pci, ppi);
+        new_tree->child[1]=ExtendedMathExpr(pci, ppi);
 
         pci->debug_file.Out("End Expr");
         return new_tree;
@@ -650,7 +712,13 @@ void PrintTree(TreeNode* node, int sh=0)
     printf("[%s]", NodeKindStr[node->node_kind]);
 
     if(node->node_kind==OPER_NODE) printf("[%s]", TokenTypeStr[node->oper]);
-    else if(node->node_kind==NUM_NODE) printf("[%d]", node->num);
+    else if(node->node_kind==NUM_NODE) 
+    {
+        if (node->expr_data_type == REAL)
+            printf("[%g]", node->real_num);
+        else
+            printf("[%d]", node->num);
+    } 
     else if(node->node_kind==ID_NODE || node->node_kind==READ_NODE || node->node_kind==ASSIGN_NODE) printf("[%s]", node->id);
 
     if(node->expr_data_type!=VOID) printf("[%s]", ExprDataTypeStr[node->expr_data_type]);
@@ -689,6 +757,7 @@ struct VariableInfo
 {
     char* name;
     int memloc;
+    ExprDataType type;
     LineLocation* head_line; // the head of linked list of source line locations
     LineLocation* tail_line; // the tail of linked list of source line locations
     VariableInfo* next_var; // the next variable in the linked list in the same hash bucket of the symbol table
@@ -748,6 +817,8 @@ struct SymbolTable
         vi->head_line=vi->tail_line=lineloc;
         vi->next_var=0;
         vi->memloc=num_vars++;
+        vi->type = VOID;
+
         AllocateAndCopy(&vi->name, name);
 
         if(!prev) var_info[h]=vi;
@@ -762,7 +833,7 @@ struct SymbolTable
             VariableInfo* curv=var_info[i];
             while(curv)
             {
-                printf("[Var=%s][Mem=%d]", curv->name, curv->memloc);
+                printf("[Var=%s][Mem=%d][Type=%s]", curv->name, curv->memloc, ExprDataTypeStr[curv->type]);
                 LineLocation* curl=curv->head_line;
                 while(curl)
                 {
@@ -803,27 +874,129 @@ void Analyze(TreeNode* node, SymbolTable* symbol_table)
 {
     int i;
 
-    if(node->node_kind==ID_NODE || node->node_kind==READ_NODE || node->node_kind==ASSIGN_NODE)
+    if(node->node_kind==READ_NODE || node->node_kind==ASSIGN_NODE)
         symbol_table->Insert(node->id, node->line_num);
 
     for(i=0;i<MAX_CHILDREN;i++) if(node->child[i]) Analyze(node->child[i], symbol_table);
 
-    if(node->node_kind==OPER_NODE)
+    if (node->node_kind == ID_NODE)
     {
-        if(node->oper==EQUAL || node->oper==LESS_THAN) node->expr_data_type=BOOLEAN;
-        else node->expr_data_type=INTEGER;
-    }
-    else if(node->node_kind==ID_NODE || node->node_kind==NUM_NODE) node->expr_data_type=INTEGER;
+        VariableInfo* variable = symbol_table->Find(node->id);
 
-    if(node->node_kind==OPER_NODE)
-    {
-        if(node->child[0]->expr_data_type!=INTEGER || node->child[1]->expr_data_type!=INTEGER)
-            printf("ERROR Operator applied to non-integers\n");
+        if (!variable)
+        {
+            symbol_table->Insert(node->id, node->line_num);
+            variable = symbol_table->Find(node->id);
+        }
+
+        if (variable->type == VOID)
+        {
+            printf("ERROR: Variable '%s' used before its first assignment\n", node->id);
+        }
+
+        node->expr_data_type = variable->type;
     }
-    if(node->node_kind==IF_NODE && node->child[0]->expr_data_type!=BOOLEAN) printf("ERROR If test must be BOOLEAN\n");
-    if(node->node_kind==REPEAT_NODE && node->child[1]->expr_data_type!=BOOLEAN) printf("ERROR Repeat test must be BOOLEAN\n");
-    if(node->node_kind==WRITE_NODE && node->child[0]->expr_data_type!=INTEGER) printf("ERROR Write works only for INTEGER\n");
-    if(node->node_kind==ASSIGN_NODE && node->child[0]->expr_data_type!=INTEGER) printf("ERROR Assign works only for INTEGER\n");
+    else if (node->node_kind==NUM_NODE)
+    {
+        
+    }
+    else if(node->node_kind==OPER_NODE)
+    {
+        ExprDataType left = node->child[0]->expr_data_type;
+        ExprDataType right = node->child[1]->expr_data_type;
+
+        if (left == VOID || right == VOID)
+            node->expr_data_type = VOID;
+        else if (left != right || (left != INTEGER && left != REAL))
+        {
+            printf("ERROR: Operator operands must have same numeric type\n");
+            node->expr_data_type = VOID;
+        }
+        else if (node->oper == EQUAL || node->oper == LESS_THAN)
+        {
+            node->expr_data_type = BOOLEAN;
+        }
+        else
+        {
+            node->expr_data_type = left;
+        }
+    }
+    else if (node->node_kind == ASSIGN_NODE)
+    {
+        VariableInfo* variable = symbol_table->Find(node->id);
+        ExprDataType source_type = node->child[0]->expr_data_type;
+
+        if (source_type == VOID)
+        {
+        }
+        else if (variable->type == VOID)
+        {
+            if (source_type == INTEGER || source_type == REAL)
+            {
+                variable->type = source_type;
+            }
+            else
+            {
+                printf("ERROR: Cannot infer type of variable '%s'\n", node->id);
+            }
+        }
+        else
+        {
+            bool valid = false;
+
+            if (variable->type == INTEGER && source_type == INTEGER)
+                valid = true;
+
+            else if (variable->type == REAL &&
+                     (source_type == REAL || source_type == INTEGER))
+                valid = true;
+
+            if (!valid)
+            {
+                printf("ERROR: Invalid assignment type for variable '%s'\n",
+                       node->id);
+            }
+        }
+    }
+    else if (node->node_kind == READ_NODE)
+    {
+        VariableInfo* variable = symbol_table->Find(node->id);
+
+        if (variable->type == VOID)
+        {
+            printf("ERROR: Variable '%s' must be initialized before READ\n", node->id);
+        }
+    }
+
+    if (node->node_kind == IF_NODE &&
+        node->child[0]->expr_data_type != BOOLEAN)
+    {
+        if (node->child[0]->expr_data_type != VOID)
+        {
+            printf("ERROR: If test must be BOOLEAN\n");
+        }
+    }
+
+    // REPEAT condition must be BOOLEAN.
+    if (node->node_kind == REPEAT_NODE &&
+        node->child[1]->expr_data_type != BOOLEAN)
+    {
+        if (node->child[1]->expr_data_type != VOID)
+        {
+            printf("ERROR: Repeat test must be BOOLEAN\n");
+        }
+    }
+
+    // WRITE accepts INTEGER and REAL.
+    if (node->node_kind == WRITE_NODE)
+    {
+        ExprDataType type = node->child[0]->expr_data_type;
+
+        if (type != INTEGER && type != REAL && type != VOID)
+        {
+            printf("ERROR: WRITE requires INTEGER or REAL\n");
+        }
+    }
 
     if(node->sibling) Analyze(node->sibling, symbol_table);
 }
@@ -839,26 +1012,54 @@ int Power(int a, int b)
     return 0;
 }
 
-int Evaluate(TreeNode* node, SymbolTable* symbol_table, int* variables)
+double Evaluate(TreeNode* node, SymbolTable* symbol_table, double* variables)
 {
-    if(node->node_kind==NUM_NODE) return node->num;
+    if(node->node_kind==NUM_NODE) {
+        if (node->expr_data_type == REAL)
+            return node->real_num;
+
+        return node->num;
+    }
+
     if(node->node_kind==ID_NODE) return variables[symbol_table->Find(node->id)->memloc];
 
-    int a=Evaluate(node->child[0], symbol_table, variables);
-    int b=Evaluate(node->child[1], symbol_table, variables);
+    double a=Evaluate(node->child[0], symbol_table, variables);
+    double b=Evaluate(node->child[1], symbol_table, variables);
 
     if(node->oper==EQUAL) return a==b;
     if(node->oper==LESS_THAN) return a<b;
     if(node->oper==PLUS) return a+b;
     if(node->oper==MINUS) return a-b;
     if(node->oper==TIMES) return a*b;
-    if(node->oper==DIVIDE) return a/b;
-    if(node->oper==POWER) return Power(a,b);
+    if(node->oper==DIVIDE)
+    {
+        if (b == 0)
+        {
+            printf("ERROR: Division by zero\n");
+            throw 0;
+        }
+
+        if (node->expr_data_type == INTEGER)
+            return static_cast<int>(a) / static_cast<int>(b);
+
+        return a / b;
+    }
+    if(node->oper==POWER) return pow(a,b);
+    if (node->oper==PLUS_PLUS)
+    {
+        double sum = a + b;
+        return sum * sum;
+    }
+    if (node->oper==MINUS_MINUS)
+    {
+        double diff = a - b;
+        return diff * diff;
+    }
     throw 0;
     return 0;
 }
 
-void RunProgram(TreeNode* node, SymbolTable* symbol_table, int* variables)
+void RunProgram(TreeNode* node, SymbolTable* symbol_table, double* variables)
 {
     if(node->node_kind==IF_NODE)
     {
@@ -868,18 +1069,18 @@ void RunProgram(TreeNode* node, SymbolTable* symbol_table, int* variables)
     }
     if(node->node_kind==ASSIGN_NODE)
     {
-        int v=Evaluate(node->child[0], symbol_table, variables);
+        double v=Evaluate(node->child[0], symbol_table, variables);
         variables[symbol_table->Find(node->id)->memloc]=v;
     }
     if(node->node_kind==READ_NODE)
     {
         printf("Enter %s: ", node->id);
-        scanf("%d", &variables[symbol_table->Find(node->id)->memloc]);
+        scanf("%lf", &variables[symbol_table->Find(node->id)->memloc]);
     }
     if(node->node_kind==WRITE_NODE)
     {
-        int v=Evaluate(node->child[0], symbol_table, variables);
-        printf("Val: %d\n", v);
+        double v=Evaluate(node->child[0], symbol_table, variables);
+        printf("Val: %g\n", v);
     }
     if(node->node_kind==REPEAT_NODE)
     {
@@ -895,7 +1096,7 @@ void RunProgram(TreeNode* node, SymbolTable* symbol_table, int* variables)
 void RunProgram(TreeNode* syntax_tree, SymbolTable* symbol_table)
 {
     int i;
-    int* variables=new int[symbol_table->num_vars];
+    double* variables=new double[symbol_table->num_vars];
     for(i=0;i<symbol_table->num_vars;i++) variables[i]=0;
     RunProgram(syntax_tree, symbol_table, variables);
     delete[] variables;
