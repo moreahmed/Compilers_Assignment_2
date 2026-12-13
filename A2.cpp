@@ -216,6 +216,7 @@ const Token symbolic_tokens[]=
     Token(PLUS_PLUS, "++"),
     Token(MINUS_MINUS, "--"),
     Token(PLUS_PLUS, "+-"),
+    Token(PLUS_PLUS, "-+"),
     Token(PLUS, "+"),
     Token(MINUS, "-"),
     Token(TIMES, "*"),
